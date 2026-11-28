@@ -1,0 +1,85 @@
+name: Build StrudsRTP JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Auto-Generate Project Structure
+        run: |
+          mkdir -p src/main/java/com/strudsen/rtp src/main/resources
+          mv StrudsRTP.java src/main/java/com/strudsen/rtp/StrudsRTP.java
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsRTP
+          version: 1.0.0
+          main: com.strudsen.rtp.StrudsRTP
+          api-version: '1.21'
+          description: Far-range solo /rtp and 2-player /rtpqueue plugin
+          commands:
+            rtp:
+              description: Randomly teleports you far away from spawn
+              usage: /rtp
+            rtpqueue:
+              description: Join the queue to randomly teleport with another player
+              usage: /rtpqueue
+              aliases: [rtpq]
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsRTP</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsRTP-1.0.0
+          path: target/StrudsRTP-1.0.0.jar
