@@ -150,8 +150,6 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                     player.playSound(cached, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
                     player.sendMessage(Component.text("Randomly teleported in ", NamedTextColor.GREEN)
                             .append(Component.text(dimLabel, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
-                            .append(Component.text(" to ", NamedTextColor.GREEN))
-                            .append(Component.text(String.format("X: %d, Y: %d, Z: %d", cached.getBlockX(), cached.getBlockY(), cached.getBlockZ()), NamedTextColor.GOLD))
                             .append(Component.text("!", NamedTextColor.GREEN)));
                 }
             });
@@ -177,8 +175,6 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                         player.playSound(loc, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
                         player.sendMessage(Component.text("Randomly teleported in ", NamedTextColor.GREEN)
                                 .append(Component.text(dimLabel, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
-                                .append(Component.text(" to ", NamedTextColor.GREEN))
-                                .append(Component.text(String.format("X: %d, Y: %d, Z: %d", loc.getBlockX(), loc.getBlockY(), loc.getBlockZ()), NamedTextColor.GOLD))
                                 .append(Component.text("!", NamedTextColor.GREEN)));
                     }
                 });
@@ -282,9 +278,8 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                 p1.playSound(loc1, Sound.ENTITY_ENDER_DRAGON_GROWL, 0.7f, 1.2f);
                 p2.playSound(loc2, Sound.ENTITY_ENDER_DRAGON_GROWL, 0.7f, 1.2f);
 
-                String coords = String.format("X: %d, Y: %d, Z: %d", baseLoc.getBlockX(), baseLoc.getBlockY(), baseLoc.getBlockZ());
-                p1.sendMessage(Component.text("Teleported together to " + coords + "!", NamedTextColor.GREEN));
-                p2.sendMessage(Component.text("Teleported together to " + coords + "!", NamedTextColor.GREEN));
+                p1.sendMessage(Component.text("Teleported together to a random location!", NamedTextColor.GREEN));
+                p2.sendMessage(Component.text("Teleported together to a random location!", NamedTextColor.GREEN));
             });
         });
     }
