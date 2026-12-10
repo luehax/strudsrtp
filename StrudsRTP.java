@@ -6,6 +6,7 @@ import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.HeightMap;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Sound;
@@ -261,8 +262,10 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                 Location loc2 = baseLoc.clone().add(2.0, 0, 0);
                 loc2.setYaw(90f);
 
-                loc1.setY(world.getHighestBlockYAt(loc1) + 1.0);
-                loc2.setY(world.getHighestBlockYAt(loc2) + 1.0);
+                int y1 = world.getHighestBlockYAt(loc1.getBlockX(), loc1.getBlockZ(), HeightMap.MOTION_BLOCKING_NO_LEAVES);
+                int y2 = world.getHighestBlockYAt(loc2.getBlockX(), loc2.getBlockZ(), HeightMap.MOTION_BLOCKING_NO_LEAVES);
+                loc1.setY((y1 > world.getMinHeight() + 1 && world.getBlockAt(loc1.getBlockX(), y1, loc1.getBlockZ()).getType().isSolid()) ? y1 + 1.0 : baseLoc.getY());
+                loc2.setY((y2 > world.getMinHeight() + 1 && world.getBlockAt(loc2.getBlockX(), y2, loc2.getBlockZ()).getType().isSolid()) ? y2 + 1.0 : baseLoc.getY());
 
                 p1.teleportAsync(loc1);
                 p2.teleportAsync(loc2);
@@ -404,21 +407,40 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
             return null;
         }
 
-        // Overworld & End: scan highest solid block (in End, skips void columns where highestY <= 0)
-        int highestY = world.getHighestBlockYAt(x, z);
-        if (highestY <= world.getMinHeight() + 1 || highestY >= world.getMaxHeight() - 3) {
+        // Overworld & End: use MOTION_BLOCKING_NO_LEAVES and scan down to real solid ground
+        int highestY = world.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+        int minSafeY = (env == World.Environment.THE_END) ? 40 : (world.getMinHeight() + 2);
+        if (highestY < minSafeY || highestY >= world.getMaxHeight() - 3) {
             return null;
         }
 
-        Block ground = world.getBlockAt(x, highestY, z);
-        Block feet = world.getBlockAt(x, highestY + 1, z);
-        Block head = world.getBlockAt(x, highestY + 2, z);
+        // Walk down past any non-solid, liquid, or leaf blocks so players never spawn in the sky
+        int groundY = highestY;
+        while (groundY >= minSafeY) {
+            Material mat = world.getBlockAt(x, groundY, z).getType();
+            if (mat.isSolid() && !mat.name().endsWith("_LEAVES")) {
+                break;
+            }
+            groundY--;
+        }
+        if (groundY < minSafeY) {
+            return null;
+        }
+
+        Block ground = world.getBlockAt(x, groundY, z);
+        Block feet = world.getBlockAt(x, groundY + 1, z);
+        Block head = world.getBlockAt(x, groundY + 2, z);
 
         if (!ground.getType().isSolid()) return null;
         if (isUnsafeBlock(ground.getType())) return null;
         if (!isAirOrSafePassable(feet) || !isAirOrSafePassable(head)) return null;
 
-        return new Location(world, x + 0.5, highestY + 1.0, z + 0.5);
+        // Extra End void protection: ensure at least 1 solid block directly beneath ground (not a 1-block overhang)
+        if (env == World.Environment.THE_END && !world.getBlockAt(x, groundY - 1, z).getType().isSolid()) {
+            return null;
+        }
+
+        return new Location(world, x + 0.5, groundY + 1.0, z + 0.5);
     }
 
     private boolean isAirOrSafePassable(Block block) {
