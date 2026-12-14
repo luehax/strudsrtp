@@ -35,9 +35,79 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     // 10,000 to 100,000 blocks from spawn (clamped automatically if WorldBorder is smaller)
     private static final int MIN_RADIUS = 10_000;
     private static final int MAX_RADIUS = 100_000;
-    private static final int MAX_ATTEMPTS = 24;
+    private static final int MAX_ATTEMPTS = 40;
     private static final int BATCH_SIZE = 4;
     private static final int CACHE_TARGET_PER_WORLD = 4;
+
+    // ==================== STRICT SAFE-BLOCK WHITELISTS PER DIMENSION ====================
+    private static final Set<Material> OVERWORLD_SAFE_GROUND = EnumSet.of(
+            Material.GRASS_BLOCK,
+            Material.DIRT,
+            Material.COARSE_DIRT,
+            Material.PODZOL,
+            Material.MYCELIUM,
+            Material.ROOTED_DIRT,
+            Material.MUD,
+            Material.CLAY,
+            Material.SAND,
+            Material.RED_SAND,
+            Material.GRAVEL,
+            Material.STONE,
+            Material.DEEPSLATE,
+            Material.ANDESITE,
+            Material.DIORITE,
+            Material.GRANITE,
+            Material.TUFF,
+            Material.CALCITE,
+            Material.SANDSTONE,
+            Material.RED_SANDSTONE,
+            Material.TERRACOTTA,
+            Material.WHITE_TERRACOTTA,
+            Material.ORANGE_TERRACOTTA,
+            Material.MAGENTA_TERRACOTTA,
+            Material.LIGHT_BLUE_TERRACOTTA,
+            Material.YELLOW_TERRACOTTA,
+            Material.LIME_TERRACOTTA,
+            Material.PINK_TERRACOTTA,
+            Material.GRAY_TERRACOTTA,
+            Material.LIGHT_GRAY_TERRACOTTA,
+            Material.CYAN_TERRACOTTA,
+            Material.PURPLE_TERRACOTTA,
+            Material.BLUE_TERRACOTTA,
+            Material.BROWN_TERRACOTTA,
+            Material.GREEN_TERRACOTTA,
+            Material.RED_TERRACOTTA,
+            Material.BLACK_TERRACOTTA,
+            Material.SNOW_BLOCK,
+            Material.PACKED_ICE,
+            Material.BLUE_ICE,
+            Material.MOSS_BLOCK,
+            Material.DRIPSTONE_BLOCK
+    );
+
+    private static final Set<Material> NETHER_SAFE_GROUND = EnumSet.of(
+            Material.NETHERRACK,
+            Material.CRIMSON_NYLIUM,
+            Material.WARPED_NYLIUM,
+            Material.SOUL_SAND,
+            Material.SOUL_SOIL,
+            Material.BASALT,
+            Material.SMOOTH_BASALT,
+            Material.BLACKSTONE,
+            Material.GILDED_BLACKSTONE,
+            Material.NETHER_BRICKS,
+            Material.GRAVEL,
+            Material.NETHER_QUARTZ_ORE,
+            Material.NETHER_GOLD_ORE
+    );
+
+    private static final Set<Material> END_SAFE_GROUND = EnumSet.of(
+            Material.END_STONE,
+            Material.END_STONE_BRICKS,
+            Material.OBSIDIAN,
+            Material.PURPUR_BLOCK,
+            Material.PURPUR_PILLAR
+    );
 
     private final Queue<UUID> rtpQueue = new LinkedList<>();
     private final Set<UUID> teleporting = new HashSet<>();
@@ -77,7 +147,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
             }
         }, 20L, 20L);
 
-        getLogger().info("StrudsRTP enabled! /rtp [overworld|nether|end] (10k-100k) with instant pre-cache active.");
+        getLogger().info("StrudsRTP enabled! Strict safe-block whitelists active for Overworld, Nether, and End.");
     }
 
     @Override
@@ -142,7 +212,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         rtpQueue.remove(player.getUniqueId());
         String dimLabel = formatDimensionName(env);
 
-        // Fast-path: pop a pre-cached safe location immediately if available
+        // Fast-path: pop a pre-cached safe location immediately if available and still safe
         Location cached = pollValidCachedLocation(world, env);
         if (cached != null) {
             refillCacheAsync(env);
@@ -256,16 +326,11 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                     return;
                 }
 
-                Location loc1 = baseLoc.clone().add(-2.0, 0, 0);
+                Location loc1 = findNearbySafeOffset(world, baseLoc, -2, 0);
                 loc1.setYaw(-90f);
 
-                Location loc2 = baseLoc.clone().add(2.0, 0, 0);
+                Location loc2 = findNearbySafeOffset(world, baseLoc, 2, 0);
                 loc2.setYaw(90f);
-
-                int y1 = world.getHighestBlockYAt(loc1.getBlockX(), loc1.getBlockZ(), HeightMap.MOTION_BLOCKING_NO_LEAVES);
-                int y2 = world.getHighestBlockYAt(loc2.getBlockX(), loc2.getBlockZ(), HeightMap.MOTION_BLOCKING_NO_LEAVES);
-                loc1.setY((y1 > world.getMinHeight() + 1 && world.getBlockAt(loc1.getBlockX(), y1, loc1.getBlockZ()).getType().isSolid()) ? y1 + 1.0 : baseLoc.getY());
-                loc2.setY((y2 > world.getMinHeight() + 1 && world.getBlockAt(loc2.getBlockX(), y2, loc2.getBlockZ()).getType().isSolid()) ? y2 + 1.0 : baseLoc.getY());
 
                 p1.teleportAsync(loc1);
                 p2.teleportAsync(loc2);
@@ -287,6 +352,13 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         });
     }
 
+    private Location findNearbySafeOffset(World world, Location baseLoc, int dx, int dz) {
+        int tx = baseLoc.getBlockX() + dx;
+        int tz = baseLoc.getBlockZ() + dz;
+        Location candidate = checkColumnSafety(world, tx, tz);
+        return candidate != null ? candidate : baseLoc.clone();
+    }
+
     // ==================== BACKGROUND PRE-CACHE & PARALLEL ASYNC SEARCH ====================
 
     private Location pollValidCachedLocation(World world, World.Environment env) {
@@ -295,7 +367,14 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         Location loc;
         while ((loc = queue.poll()) != null) {
             if (loc.getWorld() != null && loc.getWorld().equals(world) && world.getWorldBorder().isInside(loc)) {
-                return loc;
+                int cx = loc.getBlockX() >> 4;
+                int cz = loc.getBlockZ() >> 4;
+                if (world.isChunkLoaded(cx, cz)) {
+                    Location rechecked = checkColumnSafety(world, loc.getBlockX(), loc.getBlockZ());
+                    if (rechecked != null) return rechecked;
+                } else {
+                    return loc;
+                }
             }
         }
         return null;
@@ -373,6 +452,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
 
     private int[] pickRandomCoords(World world) {
         ThreadLocalRandom rand = ThreadLocalRandom.current();
+        Location center = world.getWorldBorder().getCenter();
         double halfBorder = (world.getWorldBorder().getSize() / 2.0) - 64.0;
         int effectiveMax = (int) Math.min(MAX_RADIUS, Math.max(1_000, halfBorder));
         int effectiveMin = Math.min(MIN_RADIUS, Math.max(100, effectiveMax / 2));
@@ -385,41 +465,50 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
             distX = distZ;
             distZ = tmp;
         }
-        return new int[]{distX, distZ};
+        return new int[]{center.getBlockX() + distX, center.getBlockZ() + distZ};
     }
 
     private Location checkChunkSafety(World world, Chunk chunk, int x, int z) {
+        if (chunk == null) return null;
+        return checkColumnSafety(world, x, z);
+    }
+
+    private Location checkColumnSafety(World world, int x, int z) {
         World.Environment env = world.getEnvironment();
 
-        // Nether: scan below the bedrock roof (y = 32 to 118) for solid ground + 2 air blocks
+        // 1. NETHER: strictly scan y = 32 to 120 for whitelisted Nether ground + 2 full air blocks
         if (env == World.Environment.NETHER) {
-            for (int y = 118; y >= 32; y--) {
+            for (int y = 120; y >= 32; y--) {
                 Block ground = world.getBlockAt(x, y, z);
-                if (!ground.getType().isSolid() || ground.getType() == Material.BEDROCK || isUnsafeBlock(ground.getType())) {
-                    continue;
-                }
+                if (!isWhitelistedGround(env, ground.getType())) continue;
+
                 Block feet = world.getBlockAt(x, y + 1, z);
                 Block head = world.getBlockAt(x, y + 2, z);
-                if (isAirOrSafePassable(feet) && isAirOrSafePassable(head)) {
-                    return new Location(world, x + 0.5, y + 1.0, z + 0.5);
-                }
+                if (!isSafeStandSpace(feet, head)) continue;
+                if (!hasNoAdjacentHazards(world, x, y + 1, z)) continue;
+
+                Location loc = new Location(world, x + 0.5, y + 1.0, z + 0.5);
+                if (world.getWorldBorder().isInside(loc)) return loc;
             }
             return null;
         }
 
-        // Overworld & End: use MOTION_BLOCKING_NO_LEAVES and scan down to real solid ground
+        // 2. OVERWORLD & THE END: scan from surface down to find whitelisted solid terrain
         int highestY = world.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES);
-        int minSafeY = (env == World.Environment.THE_END) ? 40 : (world.getMinHeight() + 2);
+        int minSafeY = (env == World.Environment.THE_END) ? 45 : (world.getMinHeight() + 5);
         if (highestY < minSafeY || highestY >= world.getMaxHeight() - 3) {
             return null;
         }
 
-        // Walk down past any non-solid, liquid, or leaf blocks so players never spawn in the sky
         int groundY = highestY;
         while (groundY >= minSafeY) {
             Material mat = world.getBlockAt(x, groundY, z).getType();
-            if (mat.isSolid() && !mat.name().endsWith("_LEAVES")) {
+            if (isWhitelistedGround(env, mat)) {
                 break;
+            }
+            // Stop immediately if we hit water, lava, or a non-whitelisted solid roof/structure
+            if (mat == Material.WATER || mat == Material.LAVA) {
+                return null;
             }
             groundY--;
         }
@@ -428,26 +517,68 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         }
 
         Block ground = world.getBlockAt(x, groundY, z);
+        if (!isWhitelistedGround(env, ground.getType())) return null;
+
         Block feet = world.getBlockAt(x, groundY + 1, z);
         Block head = world.getBlockAt(x, groundY + 2, z);
+        if (!isSafeStandSpace(feet, head)) return null;
+        if (!hasNoAdjacentHazards(world, x, groundY + 1, z)) return null;
 
-        if (!ground.getType().isSolid()) return null;
-        if (isUnsafeBlock(ground.getType())) return null;
-        if (!isAirOrSafePassable(feet) || !isAirOrSafePassable(head)) return null;
-
-        // Extra End void protection: ensure at least 1 solid block directly beneath ground (not a 1-block overhang)
-        if (env == World.Environment.THE_END && !world.getBlockAt(x, groundY - 1, z).getType().isSolid()) {
-            return null;
+        // Extra End void protection: must have solid ground below AND at least 5 solid neighbors around the landing block
+        if (env == World.Environment.THE_END) {
+            if (!world.getBlockAt(x, groundY - 1, z).getType().isSolid()) {
+                return null;
+            }
+            int solidNeighbors = 0;
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx == 0 && dz == 0) continue;
+                    if (world.getBlockAt(x + dx, groundY, z + dz).getType().isSolid()
+                            || world.getBlockAt(x + dx, groundY - 1, z + dz).getType().isSolid()) {
+                        solidNeighbors++;
+                    }
+                }
+            }
+            if (solidNeighbors < 5) {
+                return null;
+            }
         }
 
-        return new Location(world, x + 0.5, groundY + 1.0, z + 0.5);
+        Location loc = new Location(world, x + 0.5, groundY + 1.0, z + 0.5);
+        return world.getWorldBorder().isInside(loc) ? loc : null;
+    }
+
+    private boolean isWhitelistedGround(World.Environment env, Material mat) {
+        return switch (env) {
+            case NETHER -> NETHER_SAFE_GROUND.contains(mat);
+            case THE_END -> END_SAFE_GROUND.contains(mat);
+            default -> OVERWORLD_SAFE_GROUND.contains(mat);
+        };
+    }
+
+    private boolean isSafeStandSpace(Block feet, Block head) {
+        return isAirOrSafePassable(feet) && head.getType().isAir();
+    }
+
+    private boolean hasNoAdjacentHazards(World world, int x, int feetY, int z) {
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                Material feetMat = world.getBlockAt(x + dx, feetY, z + dz).getType();
+                Material groundMat = world.getBlockAt(x + dx, feetY - 1, z + dz).getType();
+                if (isHazardous(feetMat) || isHazardous(groundMat)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private boolean isAirOrSafePassable(Block block) {
-        return block.isPassable() && !block.isLiquid() && !isUnsafeBlock(block.getType());
+        Material type = block.getType();
+        return type.isAir() || (block.isPassable() && !block.isLiquid() && !isHazardous(type));
     }
 
-    private boolean isUnsafeBlock(Material type) {
+    private boolean isHazardous(Material type) {
         return switch (type) {
             case LAVA, WATER, MAGMA_BLOCK, CACTUS, FIRE, SOUL_FIRE, CAMPFIRE, SOUL_CAMPFIRE, POWDER_SNOW, SWEET_BERRY_BUSH -> true;
             default -> false;
