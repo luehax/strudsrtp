@@ -32,9 +32,9 @@ import java.util.concurrent.ThreadLocalRandom;
 
 public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
-    // 10,000 to 100,000 blocks from spawn (clamped automatically if WorldBorder is smaller)
-    private static final int MIN_RADIUS = 10_000;
-    private static final int MAX_RADIUS = 100_000;
+    // 25k x 25k world border (-12,500 to +12,500), with a 100-block safety buffer inside the border
+    private static final int MIN_RADIUS = 500;
+    private static final int MAX_RADIUS = 12_400;
     private static final int MAX_ATTEMPTS = 40;
     private static final int BATCH_SIZE = 4;
     private static final int CACHE_TARGET_PER_WORLD = 4;
@@ -453,11 +453,12 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     private int[] pickRandomCoords(World world) {
         ThreadLocalRandom rand = ThreadLocalRandom.current();
         Location center = world.getWorldBorder().getCenter();
-        double halfBorder = (world.getWorldBorder().getSize() / 2.0) - 64.0;
-        int effectiveMax = (int) Math.min(MAX_RADIUS, Math.max(1_000, halfBorder));
-        int effectiveMin = Math.min(MIN_RADIUS, Math.max(100, effectiveMax / 2));
+        double borderHalf = (world.getWorldBorder().getSize() / 2.0) - 100.0;
+        int borderMax = (int) Math.max(100.0, borderHalf);
+        int effectiveMax = Math.min(MAX_RADIUS, borderMax);
+        int effectiveMin = Math.min(MIN_RADIUS, Math.max(50, effectiveMax / 4));
 
-        // Pick a point outside the MIN_RADIUS square (at least one axis >= effectiveMin)
+        // Pick a point outside the effectiveMin square while staying strictly inside the 25k x 25k border
         int distX = rand.nextInt(effectiveMin, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
         int distZ = rand.nextInt(0, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
         if (rand.nextBoolean()) {
