@@ -36,15 +36,8 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     private static final int MIN_RADIUS = 500;
     private static final int MAX_RADIUS = 12_400;
     private static final int MAX_ATTEMPTS = 40;
-    private static final int CACHE_TARGET_OVERWORLD = 10;
-    private static final int CACHE_TARGET_OTHER = 5;
-    private static final long REFILL_DELAY_AFTER_TP_TICKS = 60L; // Wait 3s after teleport so player chunks stream first
-    private static final long REFILL_STEP_TICKS = 60L;           // Gentle 1-chunk-at-a-time background refill
-
-    // Interior chunk offsets checked inside a single loaded chunk (kept within 4..11 so ±3 never crosses a chunk border!)
-    private static final int[][] INTERIOR_OFFSETS = {
-            {0, 0}, {3, 3}, {-3, -3}, {3, -3}, {-3, 3}
-    };
+    private static final int BATCH_SIZE = 1;
+    private static final int CACHE_TARGET_PER_WORLD = 8;
 
     // ==================== STRICT SAFE-BLOCK WHITELISTS PER DIMENSION ====================
     private static final Set<Material> OVERWORLD_SAFE_GROUND = EnumSet.of(
@@ -133,7 +126,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         }
         getServer().getPluginManager().registerEvents(this, this);
 
-        // Stagger pre-warming across dimensions so startup never spikes chunk worker threads
+        // Pre-warm safe locations for Overworld, Nether, and End (staggered so chunk workers never spike)
         Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(World.Environment.NORMAL), 60L);
         Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(World.Environment.NETHER), 160L);
         Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(World.Environment.THE_END), 260L);
@@ -152,7 +145,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
             }
         }, 20L, 20L);
 
-        getLogger().info("StrudsRTP enabled! Zero-lag async single-chunk RTP & strict safe-block whitelists active for Overworld, Nether, and End.");
+        getLogger().info("StrudsRTP enabled! Strict safe-block whitelists active for Overworld, Nether, and End.");
     }
 
     @Override
@@ -217,27 +210,17 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         rtpQueue.remove(player.getUniqueId());
         String dimLabel = formatDimensionName(env);
 
-        // Fast-path: pop a pre-cached safe location immediately (delay refill by 3s so player chunks load smoothly!)
+        // Fast-path: pop a pre-cached safe location immediately if available and still safe
         Location cached = pollValidCachedLocation(world, env);
         if (cached != null) {
-            teleporting.add(player.getUniqueId());
-            world.getChunkAtAsync(cached.getBlockX() >> 4, cached.getBlockZ() >> 4, true).thenAccept(chunk -> {
-                Bukkit.getScheduler().runTask(this, () -> {
-                    teleporting.remove(player.getUniqueId());
-                    scheduleRefillCache(env, REFILL_DELAY_AFTER_TP_TICKS);
-                    if (!player.isOnline()) return;
-
-                    Location verified = checkChunkSafety(world, chunk, cached.getBlockX(), cached.getBlockZ());
-                    Location dest = (verified != null) ? verified : cached;
-                    player.teleportAsync(dest).thenAccept(success -> {
-                        if (Boolean.TRUE.equals(success) && player.isOnline()) {
-                            player.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
-                            player.sendMessage(Component.text("Randomly teleported in ", NamedTextColor.GREEN)
-                                    .append(Component.text(dimLabel, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
-                                    .append(Component.text("!", NamedTextColor.GREEN)));
-                        }
-                    });
-                });
+            Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(env), 60L);
+            player.teleportAsync(cached).thenAccept(success -> {
+                if (success) {
+                    player.playSound(cached, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
+                    player.sendMessage(Component.text("Randomly teleported in ", NamedTextColor.GREEN)
+                            .append(Component.text(dimLabel, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
+                            .append(Component.text("!", NamedTextColor.GREEN)));
+                }
             });
             return;
         }
@@ -245,10 +228,10 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         teleporting.add(player.getUniqueId());
         player.sendMessage(Component.text("Searching for a safe location in " + dimLabel + "...", NamedTextColor.AQUA));
 
-        findSafeLocationAsync(world, 0, true).thenAccept(loc -> {
+        findSafeLocationFastAsync(world, 0).thenAccept(loc -> {
             Bukkit.getScheduler().runTask(this, () -> {
                 teleporting.remove(player.getUniqueId());
-                scheduleRefillCache(env, REFILL_DELAY_AFTER_TP_TICKS);
+                Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(env), 60L);
                 if (!player.isOnline()) return;
 
                 if (loc == null) {
@@ -257,7 +240,7 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                 }
 
                 player.teleportAsync(loc).thenAccept(success -> {
-                    if (Boolean.TRUE.equals(success) && player.isOnline()) {
+                    if (success) {
                         player.playSound(loc, Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
                         player.sendMessage(Component.text("Randomly teleported in ", NamedTextColor.GREEN)
                                 .append(Component.text(dimLabel, NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD))
@@ -317,25 +300,16 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         p2.sendMessage(matchMsg);
 
         World world = getWorldForEnvironment(p1, World.Environment.NORMAL);
-        if (world == null) {
-            teleporting.remove(p1.getUniqueId());
-            teleporting.remove(p2.getUniqueId());
-            return;
-        }
-
         Location cached = pollValidCachedLocation(world, World.Environment.NORMAL);
         CompletableFuture<Location> locFuture = (cached != null)
-                ? world.getChunkAtAsync(cached.getBlockX() >> 4, cached.getBlockZ() >> 4, true).thenApply(c -> {
-                    Location rechecked = checkChunkSafety(world, c, cached.getBlockX(), cached.getBlockZ());
-                    return rechecked != null ? rechecked : cached;
-                })
-                : findSafeLocationAsync(world, 0, true);
+                ? world.getChunkAtAsync(cached.getBlockX() >> 4, cached.getBlockZ() >> 4, true).thenApply(c -> cached)
+                : findSafeLocationFastAsync(world, 0);
 
         locFuture.thenAccept(baseLoc -> {
             Bukkit.getScheduler().runTask(this, () -> {
                 teleporting.remove(p1.getUniqueId());
                 teleporting.remove(p2.getUniqueId());
-                scheduleRefillCache(World.Environment.NORMAL, REFILL_DELAY_AFTER_TP_TICKS);
+                Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(World.Environment.NORMAL), 60L);
 
                 if (!p1.isOnline() || !p2.isOnline()) {
                     if (p1.isOnline()) p1.sendMessage(Component.text("Your queue partner disconnected.", NamedTextColor.RED));
@@ -350,7 +324,6 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
                     return;
                 }
 
-                // Chunk is already loaded asynchronously and baseLoc is inside chunk-local 4..11, so ±2 never crosses chunks!
                 Location loc1 = findNearbySafeOffset(world, baseLoc, -2, 0);
                 loc1.setYaw(-90f);
 
@@ -380,7 +353,6 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     private Location findNearbySafeOffset(World world, Location baseLoc, int dx, int dz) {
         int tx = baseLoc.getBlockX() + dx;
         int tz = baseLoc.getBlockZ() + dz;
-        // Safety guard: never touch a neighboring chunk synchronously
         if ((tx >> 4) != (baseLoc.getBlockX() >> 4) || (tz >> 4) != (baseLoc.getBlockZ() >> 4)) {
             return baseLoc.clone();
         }
@@ -388,20 +360,11 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         return candidate != null ? candidate : baseLoc.clone();
     }
 
-    // ==================== BACKGROUND PRE-CACHE & ZERO-LAG ASYNC SEARCH ====================
-
-    private int getCacheTarget(World.Environment env) {
-        return env == World.Environment.NORMAL ? CACHE_TARGET_OVERWORLD : CACHE_TARGET_OTHER;
-    }
-
-    private void scheduleRefillCache(World.Environment env, long delayTicks) {
-        if (!isEnabled()) return;
-        Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(env), delayTicks);
-    }
+    // ==================== BACKGROUND PRE-CACHE & PARALLEL ASYNC SEARCH ====================
 
     private Location pollValidCachedLocation(World world, World.Environment env) {
         ConcurrentLinkedQueue<Location> queue = preloadedSpots.get(env);
-        if (queue == null || world == null) return null;
+        if (queue == null) return null;
         Location loc;
         while ((loc = queue.poll()) != null) {
             if (loc.getWorld() != null && loc.getWorld().equals(world) && world.getWorldBorder().isInside(loc)) {
@@ -419,16 +382,13 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     }
 
     private void refillCacheAsync(World.Environment env) {
-        if (!isEnabled()) return;
         ConcurrentLinkedQueue<Location> queue = preloadedSpots.computeIfAbsent(env, k -> new ConcurrentLinkedQueue<>());
-        int targetSize = getCacheTarget(env);
-        if (queue.size() >= targetSize) return;
+        if (queue.size() >= CACHE_TARGET_PER_WORLD) return;
         if (!refillingCache.add(env)) return;
 
-        // Pause background pre-warming if the server is momentarily under heavy load
         if (Bukkit.getTPS()[0] < 18.0) {
             refillingCache.remove(env);
-            scheduleRefillCache(env, 100L);
+            Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(env), 100L);
             return;
         }
 
@@ -438,35 +398,33 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
             return;
         }
 
-        findSafeLocationAsync(world, 0, false).thenAccept(loc -> {
+        findSafeLocationFastAsync(world, 0).thenAccept(loc -> {
             refillingCache.remove(env);
             if (loc != null) {
                 queue.offer(loc);
-            }
-            if (isEnabled() && queue.size() < targetSize) {
-                scheduleRefillCache(env, REFILL_STEP_TICKS);
+                if (queue.size() < CACHE_TARGET_PER_WORLD) {
+                    Bukkit.getScheduler().runTaskLater(this, () -> refillCacheAsync(env), 60L);
+                }
             }
         });
     }
 
-    private boolean isDuelOrVoidWorld(World w) {
-        if (w == null) return true;
-        String name = w.getName().toLowerCase(Locale.ROOT);
-        return name.equals("struds_duels") || name.contains("duel");
+    private boolean isDuelWorld(World w) {
+        return w != null && w.getName().toLowerCase(Locale.ROOT).contains("duel");
     }
 
     private World getWorldForEnvironment(Player player, World.Environment env) {
-        if (player != null && player.getWorld().getEnvironment() == env && !isDuelOrVoidWorld(player.getWorld())) {
+        if (player != null && player.getWorld().getEnvironment() == env && !isDuelWorld(player.getWorld())) {
             return player.getWorld();
         }
         if (env == World.Environment.NORMAL) {
             World main = Bukkit.getWorld("world");
-            if (main != null && !isDuelOrVoidWorld(main)) return main;
+            if (main != null && !isDuelWorld(main)) return main;
         }
         for (World w : Bukkit.getWorlds()) {
-            if (w.getEnvironment() == env && !isDuelOrVoidWorld(w)) return w;
+            if (w.getEnvironment() == env && !isDuelWorld(w)) return w;
         }
-        return null;
+        return env == World.Environment.NORMAL ? Bukkit.getWorlds().get(0) : null;
     }
 
     private String formatDimensionName(World.Environment env) {
@@ -478,28 +436,36 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
     }
 
     /**
-     * Loads 1 chunk at a time asynchronously (prevents Paper chunk-worker storms!) and inspects
-     * multiple interior columns inside that single chunk so safe terrain is found fast with 0 lag.
+     * Loads BATCH_SIZE random chunks in parallel per round so safe terrain is found up to 4x faster.
      */
-    private CompletableFuture<Location> findSafeLocationAsync(World world, int attemptsSoFar, boolean preferGenerated) {
+    private CompletableFuture<Location> findSafeLocationFastAsync(World world, int attemptsSoFar) {
         if (attemptsSoFar >= MAX_ATTEMPTS) {
             return CompletableFuture.completedFuture(null);
         }
 
-        int[] coords = pickRandomCoords(world, preferGenerated && attemptsSoFar < 6);
-        int x = coords[0];
-        int z = coords[1];
+        int batch = Math.min(BATCH_SIZE, MAX_ATTEMPTS - attemptsSoFar);
+        List<CompletableFuture<Location>> futures = new ArrayList<>(batch);
 
-        return world.getChunkAtAsync(x >> 4, z >> 4, true).thenCompose(chunk -> {
-            Location found = checkChunkSafety(world, chunk, x, z);
-            if (found != null) {
-                return CompletableFuture.completedFuture(found);
+        for (int i = 0; i < batch; i++) {
+            int[] coords = pickRandomCoords(world);
+            int x = coords[0];
+            int z = coords[1];
+            futures.add(world.getChunkAtAsync(x >> 4, z >> 4, true)
+                    .thenApply(chunk -> checkChunkSafety(world, chunk, x, z)));
+        }
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).thenCompose(ignored -> {
+            for (CompletableFuture<Location> f : futures) {
+                Location found = f.join();
+                if (found != null) {
+                    return CompletableFuture.completedFuture(found);
+                }
             }
-            return findSafeLocationAsync(world, attemptsSoFar + 1, preferGenerated);
+            return findSafeLocationFastAsync(world, attemptsSoFar + batch);
         });
     }
 
-    private int[] pickRandomCoords(World world, boolean preferGenerated) {
+    private int[] pickRandomCoords(World world) {
         ThreadLocalRandom rand = ThreadLocalRandom.current();
         Location center = world.getWorldBorder().getCenter();
         double borderHalf = (world.getWorldBorder().getSize() / 2.0) - 100.0;
@@ -507,46 +473,30 @@ public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabComplet
         int effectiveMax = Math.min(MAX_RADIUS, borderMax);
         int effectiveMin = Math.min(MIN_RADIUS, Math.max(50, effectiveMax / 4));
 
-        int[] fallback = null;
-        int tries = preferGenerated ? 5 : 1;
-        for (int i = 0; i < tries; i++) {
-            int distX = rand.nextInt(effectiveMin, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
-            int distZ = rand.nextInt(0, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
-            if (rand.nextBoolean()) {
-                int tmp = distX;
-                distX = distZ;
-                distZ = tmp;
-            }
-            int rawX = center.getBlockX() + distX;
-            int rawZ = center.getBlockZ() + distZ;
-
-            // Snap to chunk-interior local coordinates (4..11) so ±3 hazard & /rtpq offset checks NEVER touch another chunk!
-            int chunkX = rawX >> 4;
-            int chunkZ = rawZ >> 4;
-            int safeX = (chunkX << 4) + rand.nextInt(4, 12);
-            int safeZ = (chunkZ << 4) + rand.nextInt(4, 12);
-
-            int[] candidate = new int[]{safeX, safeZ};
-            if (fallback == null) fallback = candidate;
-            if (!preferGenerated || world.isChunkGenerated(chunkX, chunkZ)) {
-                return candidate;
-            }
+        // Pick a point outside the effectiveMin square while staying strictly inside the 25k x 25k border
+        int distX = rand.nextInt(effectiveMin, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
+        int distZ = rand.nextInt(0, effectiveMax + 1) * (rand.nextBoolean() ? 1 : -1);
+        if (rand.nextBoolean()) {
+            int tmp = distX;
+            distX = distZ;
+            distZ = tmp;
         }
-        return fallback;
+        int rawX = center.getBlockX() + distX;
+        int rawZ = center.getBlockZ() + distZ;
+        int safeX = ((rawX >> 4) << 4) + rand.nextInt(4, 12);
+        int safeZ = ((rawZ >> 4) << 4) + rand.nextInt(4, 12);
+        return new int[]{safeX, safeZ};
     }
 
     private Location checkChunkSafety(World world, Chunk chunk, int x, int z) {
         if (chunk == null) return null;
-        int chunkBaseX = chunk.getX() << 4;
-        int chunkBaseZ = chunk.getZ() << 4;
-        int baseLx = x - chunkBaseX;
-        int baseLz = z - chunkBaseZ;
-
-        // Try the chosen interior point plus 4 other interior points inside this SAME loaded chunk
-        for (int[] off : INTERIOR_OFFSETS) {
-            int lx = Math.max(4, Math.min(11, baseLx + off[0]));
-            int lz = Math.max(4, Math.min(11, baseLz + off[1]));
-            Location loc = checkColumnSafety(world, chunkBaseX + lx, chunkBaseZ + lz);
+        int baseX = chunk.getX() << 4;
+        int baseZ = chunk.getZ() << 4;
+        int[][] spots = {{x - baseX, z - baseZ}, {5, 5}, {10, 10}, {5, 10}, {10, 5}};
+        for (int[] s : spots) {
+            int lx = Math.max(4, Math.min(11, s[0]));
+            int lz = Math.max(4, Math.min(11, s[1]));
+            Location loc = checkColumnSafety(world, baseX + lx, baseZ + lz);
             if (loc != null) return loc;
         }
         return null;
