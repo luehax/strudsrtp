@@ -7,30 +7,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Generate Plugin Source & Config
+      - name: Auto-Generate Project Structure
         run: |
-          rm -rf src target pom.xml
           mkdir -p src/main/java/com/strudsen/rtp src/main/resources
+          mv StrudsRTP.java src/main/java/com/strudsen/rtp/StrudsRTP.java
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRTP
-          version: 1.1.0
+          version: 1.0.0
           main: com.strudsen.rtp.StrudsRTP
           api-version: '1.21'
-          description: Zero-lag async /rtp and 2-player /rtpqueue (/rtpq) with pre-warmed 25k x 25k safe location pool
-          softdepend: [StrudsCombat]
+          description: Far-range solo /rtp and 2-player /rtpqueue plugin
           commands:
             rtp:
               description: Randomly teleports you far away from spawn
               usage: /rtp
             rtpqueue:
               description: Join the queue to randomly teleport with another player
-              usage: /rtpqueue [leave]
+              usage: /rtpqueue
               aliases: [rtpq]
           EOF
 
@@ -41,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRTP</artifactId>
-              <version>1.1.0</version>
+              <version>1.0.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -74,343 +75,11 @@ jobs:
           </project>
           EOF
 
-          cat << 'EOF' > src/main/java/com/strudsen/rtp/StrudsRTP.java
-          package com.strudsen.rtp;
-
-          import net.kyori.adventure.text.Component;
-          import net.kyori.adventure.text.format.NamedTextColor;
-          import net.kyori.adventure.text.format.TextColor;
-          import net.kyori.adventure.text.format.TextDecoration;
-          import org.bukkit.Bukkit;
-          import org.bukkit.Location;
-          import org.bukkit.Material;
-          import org.bukkit.Sound;
-          import org.bukkit.World;
-          import org.bukkit.block.Block;
-          import org.bukkit.command.Command;
-          import org.bukkit.command.CommandExecutor;
-          import org.bukkit.command.CommandSender;
-          import org.bukkit.command.TabCompleter;
-          import org.bukkit.entity.Player;
-          import org.bukkit.event.EventHandler;
-          import org.bukkit.event.Listener;
-          import org.bukkit.event.player.PlayerQuitEvent;
-          import org.bukkit.plugin.Plugin;
-          import org.bukkit.plugin.java.JavaPlugin;
-          import org.jetbrains.annotations.NotNull;
-          import org.jetbrains.annotations.Nullable;
-
-          import java.lang.reflect.Method;
-          import java.util.*;
-          import java.util.concurrent.ConcurrentLinkedQueue;
-          import java.util.concurrent.ThreadLocalRandom;
-          import java.util.function.Consumer;
-
-          public class StrudsRTP extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
-
-              private static final int MIN_RADIUS = 1_500;
-              private static final int MAX_RADIUS = 12_350;        // Safely inside 25k x 25k (-12,500 to +12,500)
-              private static final int POOL_TARGET_SIZE = 12;      // Pre-warmed safe spots for instant 0-lag /rtp
-              private static final long RTP_COOLDOWN_MS = 10_000L; // 10s cooldown
-              private static final int MAX_ASYNC_ATTEMPTS = 16;
-
-              private static final TextColor DARK_PINK = TextColor.color(0xD63384);
-
-              private final Queue<Location> prewarmedLocations = new ConcurrentLinkedQueue<>();
-              private final LinkedHashSet<UUID> rtpQueue = new LinkedHashSet<>();
-              private final Map<UUID, Long> cooldowns = new HashMap<>();
-              private final Set<UUID> pendingTeleports = new HashSet<>();
-              private volatile boolean prewarmInFlight = false;
-
-              @Override
-              public void onEnable() {
-                  if (getCommand("rtp") != null) {
-                      getCommand("rtp").setExecutor(this);
-                      getCommand("rtp").setTabCompleter(this);
-                  }
-                  if (getCommand("rtpqueue") != null) {
-                      getCommand("rtpqueue").setExecutor(this);
-                      getCommand("rtpqueue").setTabCompleter(this);
-                  }
-                  getServer().getPluginManager().registerEvents(this, this);
-
-                  // Gently pre-warm 1 safe RTP location every 2 seconds in the background (0 main-thread lag)
-                  Bukkit.getScheduler().runTaskTimer(this, this::refillPoolTick, 40L, 40L);
-                  getLogger().info("StrudsRTP v1.1.0 enabled! Async chunk loading & 25k x 25k pre-warmed RTP pool active.");
-              }
-
-              @Override
-              public void onDisable() {
-                  prewarmedLocations.clear();
-                  rtpQueue.clear();
-                  pendingTeleports.clear();
-              }
-
-              private World getOverworld() {
-                  World w = Bukkit.getWorld("world");
-                  if (w != null) return w;
-                  for (World candidate : Bukkit.getWorlds()) {
-                      if (candidate.getEnvironment() == World.Environment.NORMAL && !candidate.getName().equalsIgnoreCase("struds_duels")) {
-                          return candidate;
-                      }
-                  }
-                  return Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
-              }
-
-              private boolean isInCombat(Player p) {
-                  Plugin combat = Bukkit.getPluginManager().getPlugin("StrudsCombat");
-                  if (combat != null && combat.isEnabled()) {
-                      try {
-                          Method m = combat.getClass().getMethod("isInCombat", Player.class);
-                          Object res = m.invoke(combat, p);
-                          if (Boolean.TRUE.equals(res)) return true;
-                      } catch (Throwable ignored) {}
-                  }
-                  return false;
-              }
-
-              // ==================== COMMANDS ====================
-
-              @Override
-              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
-                  if (!(sender instanceof Player p)) {
-                      sender.sendMessage("Players only.");
-                      return true;
-                  }
-
-                  String cmd = command.getName().toLowerCase(Locale.ROOT);
-                  UUID uid = p.getUniqueId();
-
-                  if (cmd.equals("rtpqueue")) {
-                      if (args.length >= 1 && args[0].equalsIgnoreCase("leave")) {
-                          if (rtpQueue.remove(uid)) {
-                              p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
-                              p.sendMessage(Component.text("✦ Left the /rtpq queue.", NamedTextColor.YELLOW));
-                          } else {
-                              p.sendMessage(Component.text("You are not in the /rtpq queue.", NamedTextColor.GRAY));
-                          }
-                          return true;
-                      }
-
-                      if (rtpQueue.remove(uid)) {
-                          p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
-                          p.sendMessage(Component.text("✦ Left the /rtpq queue.", NamedTextColor.YELLOW));
-                          return true;
-                      }
-
-                      if (isInCombat(p)) {
-                          p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                          p.sendMessage(Component.text("You cannot use /rtpq while in combat!", NamedTextColor.RED));
-                          return true;
-                      }
-
-                      rtpQueue.add(uid);
-                      p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.8f, 1.3f);
-                      p.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
-                              .append(Component.text("Joined ", NamedTextColor.LIGHT_PURPLE))
-                              .append(Component.text("/rtpq", NamedTextColor.GOLD, TextDecoration.BOLD))
-                              .append(Component.text("! Waiting for another player... (Type /rtpq again to leave)", NamedTextColor.LIGHT_PURPLE)));
-                      tryMatchRtpQueue();
-                      return true;
-                  }
-
-                  // Solo /rtp
-                  if (pendingTeleports.contains(uid)) {
-                      p.sendMessage(Component.text("Already finding a safe location...", NamedTextColor.YELLOW));
-                      return true;
-                  }
-                  if (isInCombat(p)) {
-                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                      p.sendMessage(Component.text("You cannot /rtp while in combat!", NamedTextColor.RED));
-                      return true;
-                  }
-
-                  long now = System.currentTimeMillis();
-                  if (!p.isOp()) {
-                      long until = cooldowns.getOrDefault(uid, 0L);
-                      if (now < until) {
-                          long secs = Math.max(1L, (until - now + 999L) / 1000L);
-                          p.sendMessage(Component.text("Please wait " + secs + "s before using /rtp again.", NamedTextColor.RED));
-                          return true;
-                      }
-                  }
-
-                  pendingTeleports.add(uid);
-                  acquireSafeLocationAsync(loc -> {
-                      pendingTeleports.remove(uid);
-                      if (!p.isOnline() || p.isDead()) return;
-                      if (loc == null) {
-                          p.sendMessage(Component.text("Could not find a safe spot right now. Try /rtp again!", NamedTextColor.RED));
-                          return;
-                      }
-                      cooldowns.put(uid, System.currentTimeMillis() + RTP_COOLDOWN_MS);
-                      p.teleportAsync(loc).thenAccept(ok -> {
-                          if (Boolean.TRUE.equals(ok) && p.isOnline()) {
-                              p.playSound(loc, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.1f);
-                              p.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
-                                      .append(Component.text("Randomly teleported to ", NamedTextColor.GREEN))
-                                      .append(Component.text(loc.getBlockX() + ", " + loc.getBlockY() + ", " + loc.getBlockZ(), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                      .append(Component.text("!", NamedTextColor.GREEN)));
-                          }
-                      });
-                  });
-                  return true;
-              }
-
-              @Override
-              public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
-                  if (command.getName().equalsIgnoreCase("rtpqueue") && args.length == 1) {
-                      return "leave".startsWith(args[0].toLowerCase(Locale.ROOT)) ? List.of("leave") : Collections.emptyList();
-                  }
-                  return Collections.emptyList();
-              }
-
-              @EventHandler
-              public void onQuit(PlayerQuitEvent event) {
-                  UUID uid = event.getPlayer().getUniqueId();
-                  rtpQueue.remove(uid);
-                  pendingTeleports.remove(uid);
-              }
-
-              // ==================== 2-PLAYER /RTPQ MATCHING ====================
-
-              private void tryMatchRtpQueue() {
-                  rtpQueue.removeIf(uid -> {
-                      Player p = Bukkit.getPlayer(uid);
-                      return p == null || !p.isOnline() || p.isDead() || isInCombat(p);
-                  });
-
-                  while (rtpQueue.size() >= 2) {
-                      Iterator<UUID> it = rtpQueue.iterator();
-                      UUID id1 = it.next();
-                      it.remove();
-                      UUID id2 = it.next();
-                      it.remove();
-
-                      Player p1 = Bukkit.getPlayer(id1);
-                      Player p2 = Bukkit.getPlayer(id2);
-                      if (p1 == null || p2 == null) continue;
-
-                      acquireSafeLocationAsync(center -> {
-                          if (!p1.isOnline() || !p2.isOnline() || center == null) return;
-                          World w = center.getWorld();
-                          Location loc1 = findSafeNear(w, center.getBlockX() - 6, center.getBlockZ(), -90f);
-                          Location loc2 = findSafeNear(w, center.getBlockX() + 6, center.getBlockZ(), 90f);
-
-                          p1.teleportAsync(loc1).thenAccept(ok -> {
-                              if (Boolean.TRUE.equals(ok) && p1.isOnline()) {
-                                  p1.playSound(loc1, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.1f);
-                                  p1.sendMessage(Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
-                                          .append(Component.text("RTP Queue match found against ", NamedTextColor.GREEN))
-                                          .append(Component.text(p2.getName(), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                          .append(Component.text("!", NamedTextColor.GREEN)));
-                              }
-                          });
-                          p2.teleportAsync(loc2).thenAccept(ok -> {
-                              if (Boolean.TRUE.equals(ok) && p2.isOnline()) {
-                                  p2.playSound(loc2, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.1f);
-                                  p2.sendMessage(Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
-                                          .append(Component.text("RTP Queue match found against ", NamedTextColor.GREEN))
-                                          .append(Component.text(p1.getName(), NamedTextColor.GOLD, TextDecoration.BOLD))
-                                          .append(Component.text("!", NamedTextColor.GREEN)));
-                              }
-                          });
-                      });
-                  }
-              }
-
-              private Location findSafeNear(World w, int x, int z, float yaw) {
-                  int y = w.getHighestBlockYAt(x, z);
-                  return new Location(w, x + 0.5, y + 1.0, z + 0.5, yaw, 0f);
-              }
-
-              // ==================== ZERO-LAG ASYNC CHUNK + PRE-WARMED POOL ====================
-
-              private void refillPoolTick() {
-                  if (prewarmInFlight || prewarmedLocations.size() >= POOL_TARGET_SIZE) return;
-                  prewarmInFlight = true;
-                  findSafeLocationAsync(MAX_ASYNC_ATTEMPTS, loc -> {
-                      prewarmInFlight = false;
-                      if (loc != null && prewarmedLocations.size() < POOL_TARGET_SIZE) {
-                          prewarmedLocations.offer(loc);
-                      }
-                  });
-              }
-
-              private void acquireSafeLocationAsync(Consumer<Location> callback) {
-                  Location cached = prewarmedLocations.poll();
-                  if (cached != null && cached.getWorld() != null) {
-                      // Re-verify chunk asynchronously (instant if already loaded) so teleport never stalls
-                      cached.getWorld().getChunkAtAsync(cached.getBlockX() >> 4, cached.getBlockZ() >> 4, true).thenAccept(chunk ->
-                              Bukkit.getScheduler().runTask(this, () -> callback.accept(cached))
-                      );
-                      return;
-                  }
-                  findSafeLocationAsync(MAX_ASYNC_ATTEMPTS, callback);
-              }
-
-              private void findSafeLocationAsync(int attemptsLeft, Consumer<Location> callback) {
-                  World world = getOverworld();
-                  if (world == null || attemptsLeft <= 0) {
-                      Bukkit.getScheduler().runTask(this, () -> callback.accept(null));
-                      return;
-                  }
-
-                  ThreadLocalRandom rng = ThreadLocalRandom.current();
-                  int rx = rng.nextInt(-MAX_RADIUS, MAX_RADIUS + 1);
-                  int rz = rng.nextInt(-MAX_RADIUS, MAX_RADIUS + 1);
-                  if (Math.abs(rx) < MIN_RADIUS && Math.abs(rz) < MIN_RADIUS) {
-                      rx = rng.nextBoolean() ? MIN_RADIUS + rng.nextInt(MAX_RADIUS - MIN_RADIUS) : -(MIN_RADIUS + rng.nextInt(MAX_RADIUS - MIN_RADIUS));
-                  }
-
-                  final int fx = rx;
-                  final int fz = rz;
-                  world.getChunkAtAsync(fx >> 4, fz >> 4, true).thenAccept(chunk -> {
-                      Bukkit.getScheduler().runTask(this, () -> {
-                          int y = world.getHighestBlockYAt(fx, fz);
-                          if (y < 60 || y > 240) {
-                              findSafeLocationAsync(attemptsLeft - 1, callback);
-                              return;
-                          }
-                          Block ground = world.getBlockAt(fx, y, fz);
-                          if (!isSafeGround(ground.getType())) {
-                              findSafeLocationAsync(attemptsLeft - 1, callback);
-                              return;
-                          }
-                          Block feet = world.getBlockAt(fx, y + 1, fz);
-                          Block head = world.getBlockAt(fx, y + 2, fz);
-                          if (!feet.getType().isAir() || !head.getType().isAir()) {
-                              findSafeLocationAsync(attemptsLeft - 1, callback);
-                              return;
-                          }
-                          callback.accept(new Location(world, fx + 0.5, y + 1.0, fz + 0.5));
-                      });
-                  });
-              }
-
-              private boolean isSafeGround(Material m) {
-                  if (!m.isSolid()) return false;
-                  return m != Material.WATER
-                          && m != Material.LAVA
-                          && m != Material.MAGMA_BLOCK
-                          && m != Material.CACTUS
-                          && m != Material.POWDER_SNOW
-                          && m != Material.FIRE
-                          && m != Material.SOUL_FIRE
-                          && m != Material.CAMPFIRE
-                          && m != Material.SOUL_CAMPFIRE
-                          && m != Material.SWEET_BERRY_BUSH
-                          && m != Material.POINTED_DRIPSTONE;
-              }
-          }
-          EOF
-
       - name: Compile JAR
-        run: mvn -B package
+        run: mvn clean package
 
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRTP-1.1.0
-          path: target/StrudsRTP-1.1.0.jar
-          if-no-files-found: error
+          name: StrudsRTP-1.0.0
+          path: target/StrudsRTP-1.0.0.jar
