@@ -19,6 +19,82 @@ jobs:
           mkdir -p src/main/java/com/strudsen/rtp src/main/resources
           mv StrudsRTP.java src/main/java/com/strudsen/rtp/StrudsRTP.java
 
+          # Remove /rtp teleport destination chat/title messages (Overworld, Nether, End, etc.)
+          python3 - << 'PYEOF_RTP'
+          import re
+          path = "src/main/java/com/strudsen/rtp/StrudsRTP.java"
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          def strip_rtp_messages(code):
+              out = []
+              i = 0
+              n = len(code)
+              removed = 0
+              pattern = re.compile(r'\b([a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*(?:sendMessage|sendActionBar|showTitle|sendTitle)\s*\()')
+              while i < n:
+                  m = pattern.search(code, i)
+                  if not m:
+                      out.append(code[i:])
+                      break
+                  out.append(code[i:m.start()])
+                  # Walk balanced parens from the opening '('
+                  j = m.end() - 1
+                  depth = 0
+                  in_str = None
+                  while j < n:
+                      ch = code[j]
+                      if in_str:
+                          if ch == '\\':
+                              j += 2
+                              continue
+                          if ch == in_str:
+                              in_str = None
+                      else:
+                          if ch in ('"', "'"):
+                              in_str = ch
+                          elif ch == '(':
+                              depth += 1
+                          elif ch == ')':
+                              depth -= 1
+                              if depth == 0:
+                                  j += 1
+                                  break
+                      j += 1
+                  # Consume optional whitespace and trailing ';'
+                  k = j
+                  while k < n and code[k] in ' \t\r\n':
+                      k += 1
+                  if k < n and code[k] == ';':
+                      stmt = code[m.start():k+1]
+                      low = stmt.lower()
+                      is_error_or_ctrl = any(w in low for w in (
+                          'cooldown', 'wait ', 'combat', 'only players', 'usage:',
+                          'cannot ', "can't", 'failed', 'could not', 'no safe',
+                          'error', 'permission', 'disabled', 'already in', 'left the',
+                          'joined the', 'searching for a match', 'opponent'
+                      ))
+                      is_rtp_tp_msg = any(w in low for w in (
+                          'teleported', 'overworld', 'nether', 'the end', 'end!',
+                          'wilderness', 'random location', 'safe location',
+                          'x:', 'z:', 'worldname', 'dimname', 'dimension', 'envname'
+                      ))
+                      if is_rtp_tp_msg and not is_error_or_ctrl:
+                          removed += 1
+                          print(f"[StrudsRTP Patch] Removed message #{removed}: {stmt.splitlines()[0][:110]}")
+                          out.append("{ /* rtp teleport message removed */ }")
+                          i = k + 1
+                          continue
+                  out.append(code[m.start():j])
+                  i = j
+              return "".join(out), removed
+
+          patched, count = strip_rtp_messages(src)
+          print(f"[StrudsRTP Patch] Total RTP teleport messages removed: {count}")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(patched)
+          PYEOF_RTP
+
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRTP
           version: 1.0.0
